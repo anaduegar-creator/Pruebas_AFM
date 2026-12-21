@@ -1,0 +1,36 @@
+﻿archivo,segmento,tipo,ajuste,duracion_registrada_s,duracion_configurada_s,muestras,marca_JPK,diferencia_marcas_s,canales,altura_min_um,altura_max_um,fuerza_max_nN
+2026.02.12_MCF7_1p-0000.jpk-force,0,extend,z-extend-force,2.988,6.5,2988,2026-12-02 12:43:44.610 +0100,,height.dat | vDeflection.dat | measuredHeight.dat,3.570843497524999,6.557236471249999,-1.1982536136020179
+2026.02.12_MCF7_1p-0000.jpk-force,1,pause,constant-height-pause,5.0,5.0,10240,2026-12-02 12:43:49.611 +0100,5.001,measuredHeight.dat,3.56859054606025,3.5699514299709993,
+2026.02.12_MCF7_1p-0000.jpk-force,2,retract,z-retract-height,2.922,6.5,2922,2026-12-02 12:43:52.533 +0100,2.922,height.dat | vDeflection.dat | measuredHeight.dat,3.5693271380019995,6.489785220166,-1.7271510452258052
+2026.02.12_MCF7_1p-0001.jpk-force,0,extend,z-extend-force,2.928,6.5,2928,2026-12-02 12:43:55.465 +0100,,height.dat | vDeflection.dat | measuredHeight.dat,3.564766724147499,6.491651584631,-1.183890784321762
+2026.02.12_MCF7_1p-0001.jpk-force,1,pause,constant-height-pause,5.0,5.0,10240,2026-12-02 12:44:00.466 +0100,5.001,measuredHeight.dat,3.5625017578774996,3.5638571757612487,
+2026.02.12_MCF7_1p-0001.jpk-force,2,retract,z-retract-height,2.926,6.5,2926,2026-12-02 12:44:03.392 +0100,2.926,height.dat | vDeflection.dat | measuredHeight.dat,3.5632330331372497,6.487420797593249,-1.7152811062787474
+2026.02.12_MCF7_1p-0002.jpk-force,0,extend,z-extend-force,2.916,6.5,2916,2026-12-02 12:44:06.312 +0100,,height.dat | vDeflection.dat | measuredHeight.dat,3.573724519387249,6.488664639827499,-1.1748683213713336
+2026.02.12_MCF7_1p-0002.jpk-force,1,pause,constant-height-pause,5.0,5.0,10240,2026-12-02 12:44:11.312 +0100,5.0,measuredHeight.dat,3.5715025196737495,3.572829196112249,
+2026.02.12_MCF7_1p-0002.jpk-force,2,retract,z-retract-height,2.915,6.5,2915,2026-12-02 12:44:14.249 +0100,2.937,height.dat | vDeflection.dat | measuredHeight.dat,3.572235071833249,6.485559563128999,-1.7853549978463072
+2026.02.12_MCF7_1p-0003.jpk-force,0,extend,z-extend-force,2.876,6.5,2876,2026-12-02 12:44:17.108 +0100,,height.dat | vDeflection.dat | measuredHeight.dat,3.6121541091977494,6.487055940290999,-1.1208728580972205
+2026.02.12_MCF7_1p-0003.jpk-force,1,pause,constant-height-pause,5.0,5.0,10240,2026-12-02 12:44:22.108 +0100,5.0,measuredHeight.dat,3.6099246048979996,3.6112363319019996,
+2026.02.12_MCF7_1p-0003.jpk-force,2,retract,z-retract-height,2.876,6.5,2876,2026-12-02 12:44:24.985 +0100,2.877,height.dat | vDeflection.dat | measuredHeight.dat,3.6106274299352488,6.4848577536377485,-1.8492648137156065
+2026.02.12_MCF7_13_3nN-0006.jpk-force,0,extend,z-extend-force,3.299,6.5,3299,2026-12-02 17:50:56.281 +0100,,height.dat | vDeflection.dat | measuredHeight.dat,3.6116516528797495,6.9090298868302495,1.8775708403574336
+2026.02.12_MCF7_13_3nN-0006.jpk-force,1,pause,constant-height-pause,5.0,5.0,10240,2026-12-02 17:51:01.281 +0100,5.0,measuredHeight.dat,3.609422111243749,3.6107533501719993,
+2026.02.12_MCF7_13_3nN-0006.jpk-force,2,retract,z-retract-height,3.22,6.5,3220,2026-12-02 17:51:04.502 +0100,3.221,height.dat | vDeflection.dat | measuredHeight.dat,3.6101658418764995,6.82858590450175,0.321941146443491
+2026.02.12_MCF7_13_3nN-0007.jpk-force,0,extend,z-extend-force,3.232,6.5,3232,2026-12-02 17:51:07.787 +0100,,height.dat | vDeflection.dat | measuredHeight.dat,3.5990580461477495,6.82997484287075,1.869828075775786
+2026.02.12_MCF7_13_3nN-0007.jpk-force,1,pause,constant-height-pause,5.0,5.0,10240,2026-12-02 17:51:12.738 +0100,4.951,measuredHeight.dat,3.5968084922817494,3.5981576675444993,
+2026.02.12_MCF7_13_3nN-0007.jpk-force,2,retract,z-retract-height,3.226,6.5,3226,2026-12-02 17:51:16.003 +0100,3.265,height.dat | vDeflection.dat | measuredHeight.dat,3.5975499379359994,6.822058400446999,0.3076112787414771
+2026.02.12_MCF7_13_3nN-0008.jpk-force,0,extend,z-extend-force,3.226,6.5,3226,2026-12-02 17:51:19.199 +0100,,height.dat | vDeflection.dat | measuredHeight.dat,3.5988396066835,6.823725045843499,1.8763745533177487
+2026.02.12_MCF7_13_3nN-0008.jpk-force,1,pause,constant-height-pause,5.0,5.0,10240,2026-12-02 17:51:24.199 +0100,5.0,measuredHeight.dat,3.596575894911499,3.5973301842357492,
+2026.02.12_MCF7_13_3nN-0008.jpk-force,2,retract,z-retract-height,3.223,6.5,3223,2026-12-02 17:51:27.422 +0100,3.223,height.dat | vDeflection.dat | measuredHeight.dat,3.5973183785134992,6.818691096330249,0.2274347799545359
+2026.02.12_MCF7_13_3nN-0009.jpk-force,0,extend,z-extend-force,3.227,6.5,3227,2026-12-02 17:51:30.654 +0100,,height.dat | vDeflection.dat | measuredHeight.dat,3.5941996740837494,6.820081207057498,1.802613675598428
+2026.02.12_MCF7_13_3nN-0009.jpk-force,1,pause,constant-height-pause,5.0,5.0,10240,2026-12-02 17:51:35.654 +0100,5.0,measuredHeight.dat,3.591929667419999,3.5932960322922494,
+2026.02.12_MCF7_13_3nN-0009.jpk-force,2,retract,z-retract-height,3.225,6.5,3225,2026-12-02 17:51:38.879 +0100,3.225,height.dat | vDeflection.dat | measuredHeight.dat,3.592659912199249,6.81600476061,0.27612979965694956
+2026.02.12_MCF7_13_3nN-0010.jpk-force,0,extend,z-extend-force,3.217,6.5,3217,2026-12-02 17:51:42.101 +0100,,height.dat | vDeflection.dat | measuredHeight.dat,3.6014752024399996,6.81737385849575,1.8457981700081858
+2026.02.12_MCF7_13_3nN-0010.jpk-force,1,pause,constant-height-pause,5.0,5.0,10240,2026-12-02 17:51:47.101 +0100,5.0,measuredHeight.dat,3.599230099054999,3.6005335747477494,
+2026.02.12_MCF7_13_3nN-0010.jpk-force,2,retract,z-retract-height,3.216,6.5,3216,2026-12-02 17:51:50.319 +0100,3.218,height.dat | vDeflection.dat | measuredHeight.dat,3.5999551540954995,6.8141540624355,0.23501621887803872
+2026.02.12_MCF7_13_3nN-0011.jpk-force,0,extend,z-extend-force,3.23,6.5,3230,2026-12-02 17:51:53.552 +0100,,height.dat | vDeflection.dat | measuredHeight.dat,3.586497347586499,6.815390863053,1.8418237374697028
+2026.02.12_MCF7_13_3nN-0011.jpk-force,1,pause,constant-height-pause,5.0,5.0,10240,2026-12-02 17:51:58.552 +0100,5.0,measuredHeight.dat,3.584234569220749,3.5855678840444996,
+2026.02.12_MCF7_13_3nN-0011.jpk-force,2,retract,z-retract-height,3.229,6.5,3229,2026-12-02 17:52:01.781 +0100,3.229,height.dat | vDeflection.dat | measuredHeight.dat,3.5849442715952495,6.812249405912499,0.3799100691428948
+2026.02.12_MCF7_13_3nN-0005.jpk-force,0,extend,z-extend-force,3.205,6.5,3205,2026-12-02 17:49:19.223 +0100,,height.dat | vDeflection.dat | measuredHeight.dat,3.6199751724372495,6.822809202565499,1.762831325663078
+2026.02.12_MCF7_13_3nN-0005.jpk-force,1,retract,z-retract-height,3.202,6.5,3202,2026-12-02 17:49:22.426 +0100,3.203,height.dat | vDeflection.dat | measuredHeight.dat,3.6187547325644998,6.818854733646749,1.766058953552208
+2026.02.12_MCF7_5p-0000.jpk-force,0,extend,z-extend-force,3.791,6.5,3791,2026-12-02 13:45:43.108 +0100,,height.dat | vDeflection.dat | measuredHeight.dat,2.886403516761999,6.675787510459749,-4.891884757538229
+2026.02.12_MCF7_5p-0000.jpk-force,1,pause,constant-height-pause,5.0,5.0,10240,2026-12-02 13:45:48.109 +0100,5.001,measuredHeight.dat,2.884142030230499,2.8854817892909996,
+2026.02.12_MCF7_5p-0000.jpk-force,2,retract,z-retract-height,3.692,6.5,3692,2026-12-02 13:45:51.801 +0100,3.692,height.dat | vDeflection.dat | measuredHeight.dat,2.8849058776347496,6.575365684817499,-6.661287955473746

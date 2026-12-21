@@ -1,0 +1,5 @@
+# Salidas generadas del análisis AFM
+/resultados/
+/repeticiones_afm/
+/validacion_lotes/
+__pycache__/
