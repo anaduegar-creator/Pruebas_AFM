@@ -1,11 +1,14 @@
 """Análisis de un ciclo JPK de aproximación y retirada sin pausa."""
 import csv
-import re
+import hashlib
 import warnings
-from dataclasses import dataclass
-from collections import Counter, defaultdict
-from datetime import datetime
-from itertools import zip_longest
+from tempfile import NamedTemporaryFile
+from dataclasses import dataclass, replace
+from collections import Counter
+from datetime import date, datetime
+from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Alignment, Font, PatternFill
+from inventariar_afm import filtrar_medidas
 from pathlib import Path
 
 import afmformats
@@ -20,14 +23,13 @@ import modelos_afm as modelos
 
 
 datos_afm = Path.home() / "Documents" / "Datos_AFM"
-solo_validas = True
 modo_lotes = False
 archivos_por_dia = {"02.12.26": 2, "03.12.26": 2}  # 0 omite el día.
 
 modo_repeticiones = True
-fecha_repeticiones = "02/12/2026"
+fecha = None  # Todas las fechas o "02/12/2026"
 linea_celular = "MCF7"
-celula = 1
+celula = None  # Todas las células o un número
 fuerza_nominal_nN = 3.0
 protocolo = "normal"
 
@@ -41,7 +43,9 @@ archivo = (datos_afm / "MCF7_Fuerza_02.12.26"
            / "2026.02.12_MCF7_1_3nN-0012.jpk-force")
 modo_basal = "automatico"  # automatico o manual
 intervalo_basal_um = None  # En modo manual: (altura mínima, altura máxima) en µm.
-comparar_contactos = True  # False para volver al análisis habitual sin cambiar su contacto.
+limite_hertz_nm = 400.0  # Desplazamiento respecto al cruce inicial.
+min_puntos_dominio = 100
+margen_dominio_nm = 100.0  # Exigir también recorrido para estimar la pendiente y la curvatura.
 
 
 @dataclass(frozen=True)
@@ -64,9 +68,7 @@ suavizar_contacto = False
 radio_esfera_um = 5.0
 poisson = 0.5
 limite_contacto_nm = 200.0
-limite_offset_pN = 100.0
 mostrar_info = False
-diagnosticos = False  # Añade Ting 1, Ting 3 y las variantes de Hertz.
 
 
 # Lectura JPK y preprocesamiento común
@@ -93,7 +95,7 @@ def contacto_inicial(z, f):
     if not cruces.size:
         raise ValueError("Sin cruce basal antes del máximo de fuerza.")
     j = cruces[-1]
-    return z[j] - f[j]*(z[j+1]-z[j])/(f[j+1]-f[j]), j+1
+    return z[j] - f[j]*(z[j+1]-z[j])/(f[j+1]-f[j])
 
 
 def escala_robusta(x):
@@ -171,21 +173,20 @@ def limites_basales(z, f, modo, avisos):
     raise ValueError("Revisar modo_basal e intervalo_basal_um dentro del recorrido medido.")
 
 
-def leer(ruta, avisos, registro=None):
+def leer(ruta, avisos, registro):
     curva = afmformats.load_data(ruta)[0]
     meta = curva.metadata
-    if registro is not None:
-        # El nombre ya identifica el protocolo. Contrastar los campos disponibles.
-        registro["fecha"] = meta.get("date") or registro["fecha"]
-        registro["k_N_m"] = meta.get("spring constant")
-        consigna = meta.get("setpoint")
-        if consigna is None or not np.isfinite(consigna):
-            avisos.append("Setpoint no disponible. Se usó el nombre del archivo.")
-        else:
-            registro["setpoint_nN"] = consigna*1e9
-            esperada = registro.get("fuerza_nominal_nN", 3.)
-            if esperada is not None and not np.isclose(consigna, esperada*1e-9, rtol=1e-6, atol=0):
-                raise ValueError(f"Setpoint distinto de {esperada:g} nN: {consigna*1e9:g} nN.")
+    # El nombre ya identifica el protocolo. Contrastar los campos disponibles.
+    registro["fecha"] = meta.get("date") or registro["fecha"]
+    registro["k_N_m"] = meta.get("spring constant")
+    consigna = meta.get("setpoint")
+    if consigna is None or not np.isfinite(consigna):
+        avisos.append("Setpoint no disponible. Se usó el nombre del archivo.")
+    else:
+        registro["setpoint_nN"] = consigna*1e9
+        esperada = registro.get("fuerza_nominal_nN", 3.)
+        if esperada is not None and not np.isclose(consigna, esperada*1e-9, rtol=1e-6, atol=0):
+            raise ValueError(f"Setpoint distinto de {esperada:g} nN: {consigna*1e9:g} nN.")
     if mostrar_info and not (modo_lotes or modo_repeticiones):
         for clave in meta:
             print(clave, meta[clave])
@@ -206,33 +207,36 @@ def leer(ruta, avisos, registro=None):
     f = curva["force"]*1e9
     if not np.isfinite(t+z+f).all():
         raise ValueError("Muestras no finitas en el ciclo.")
-    limite, superior = limites_basales(z[a], f[a], modo_basal, avisos)
+    return t, z, f, k, a
+
+
+def corregir_basal(datos, avisos, registro, intervalo):
+    t, z, f, k, a = datos
+    limite, superior = intervalo or limites_basales(z[a], f[a], modo_basal, avisos)
     base = a & (z >= limite) & (z <= superior)
     if base.sum() < 3:
         raise ValueError("Región basal insuficiente.")
     m, b = np.polyfit(z[base], f[base], 1)
     basal = m*z+b
     corregida = f-basal
-    if registro is not None:
-        registro.update(offset_basal_nN=b, pendiente_basal_nN_um=m,
-                        fuerza_max_nN=corregida.max())
+    registro.update(offset_basal_nN=b, pendiente_basal_nN_um=m,
+                    basal_RMSE_pN=modelos.rmse_pN(corregida[base]*1e-9),
+                    fuerza_max_nN=corregida.max())
     ref = ~a & (z >= limite) & (z <= superior)
     if ref.sum() >= 3:
         diferencia = corregida[ref].mean() - corregida[base].mean()
-        if registro is not None:
-            registro["diferencia_basal_ret_menos_aprox_pN"] = diferencia*1000
+        registro["diferencia_basal_ret_menos_aprox_pN"] = diferencia*1000
         avisos.append(f"Basal retirada menos aproximación: {diferencia*1000:+.1f} pN (sin corregir).")
     else:
         avisos.append("Sin intervalo basal común para comparar las ramas.")
-    contacto, inicio = contacto_inicial(z[a], corregida[a])
-    if registro is not None:
-        registro["contacto_inicial_um"] = contacto
-    return modelos.Ciclo(t, z, f, basal, corregida, k, corregida/k/1000, a, limite, contacto, superior), inicio
+    contacto = contacto_inicial(z[a], corregida[a])
+    registro["contacto_inicial_um"] = contacto
+    return modelos.Ciclo(t, z, f, basal, corregida, k, corregida/k/1000, a, limite, contacto, superior)
 
 
 # Representación y salida de resultados
 
-def representar(c, contacto, delta, h, variantes, mascara, cfg, ruta):
+def representar(c, contacto, delta, h, ting, mascara, cfg, ruta):
     um = delta*1e6
     desplazamiento = contacto-c.z
     fig, (base, origen, flex) = plt.subplots(1, 3, figsize=(18, 5), layout="constrained")
@@ -263,20 +267,18 @@ def representar(c, contacto, delta, h, variantes, mascara, cfg, ruta):
     for eje in (base, origen):
         eje.axhline(0, color="gray", ls="--", lw=.8)
     a = c.aprox
-    curva.plot(um[a], modelos.modelo_hertz(cfg, delta[a], h.E, 0., h.offset)*1e9,
+    d_inicial, _ = modelos.datos_aproximacion(c)
+    curva.plot(um[a], modelos.modelo_conjunto(cfg, d_inicial, h.E, h.cambio, h.offset, h.pendiente)*1e9,
                "--", color="tab:red", label="Hertz")
-    # Eje común referido al contacto Hertz para comparar las mismas muestras.
-    estilos = {1: ("tab:green", ":"), 2: ("tab:orange", "--"), 3: ("black", "-.")}
-    for i, modelo in variantes.items():
-        color, estilo = estilos[i]
-        nombre = f"Ting {i}"
-        curva.plot(um, modelo.pred*1e9, estilo, color=color, label=nombre)
-        tiempo.plot(c.tiempo, modelo.pred*1e9, estilo, color=color, label=nombre)
-        for rama, marca in ((a, "o"), (~a, "x")):
-            sel = mascara & rama
-            residuos.scatter(c.tiempo[sel], modelos.residuos_pN(c, modelo, sel),
-                             s=6, marker=marca, color=color, alpha=.7,
-                             label=nombre if rama is a else None)
+    # Eje común referido al contacto conjunto para comparar las mismas muestras.
+    nombre = "Ting A" if ting.contacto_fijo else "Ting B"
+    curva.plot(um, ting.pred*1e9, "--", color="tab:orange", label=nombre)
+    tiempo.plot(c.tiempo, ting.pred*1e9, "--", color="tab:orange", label=nombre)
+    for rama, marca in ((a, "o"), (~a, "x")):
+        sel = mascara & rama
+        residuos.scatter(c.tiempo[sel], modelos.residuos_pN(c, ting, sel),
+                         s=6, marker=marca, color="tab:orange", alpha=.7,
+                         label=nombre if rama is a else None)
     residuos.axvline(c.tiempo[~a][0], color="gray", ls=":", lw=.9)
     curva.set(title="Comparación de modelos", xlabel="Indentación (µm)")
     tiempo.set(title="Ciclo completo", xlabel="Tiempo (s)")
@@ -291,107 +293,492 @@ def representar(c, contacto, delta, h, variantes, mascara, cfg, ruta):
 
 # Ejecución del análisis
 
-def analizar_medida(ruta, cfg, avisos, registro=None):
-    """Procesamiento compartido. El registro opcional conserva también resultados parciales."""
-    c, inicio = leer(ruta, avisos, registro)
-    informes = []
-    h = modelos.ajustar_aproximacion(c, inicio, cfg, avisos, informes)
-    contacto = c.contacto - h.cambio*1e6
-    delta = (contacto - c.z - c.flexion)*1e-6
+@dataclass(frozen=True)
+class RevisionAFM:
+    ciclo: modelos.Ciclo
+    punta: float  # µm, altura corregida por flexión
+    altura: float  # µm, altura medida en el contacto
+    delta: np.ndarray  # m
+    zona: np.ndarray
+    hertz: modelos.Hertz
+    limites: tuple
+    intervalos: dict
+    basal: dict
+    avisos_lectura: tuple
+    avisos_base: tuple
+    avisos_hertz: tuple
+    fijo: modelos.ResultadoTing | None
+    libre: modelos.ResultadoTing | None
+    ting: modelos.ResultadoTing
+    mascara: np.ndarray
+    errores: tuple
+    limites_ting: str
+
+    @property
+    def avisos(self):
+        if self.limites_ting == "ninguno":
+            return self.avisos_hertz
+        return (f"Límites de Ting: {self.limites_ting}",) + self.avisos_hertz
+
+
+def configuracion_actual():
+    return (f"{detector_basal}, suavizar_contacto={suavizar_contacto}, "
+            f"limite_hertz_nm={limite_hertz_nm}, min_puntos_dominio={min_puntos_dominio}, "
+            f"margen_dominio_nm={margen_dominio_nm}, limite_contacto_nm={limite_contacto_nm}")
+
+
+def huella_jpk(ruta):
+    with Path(ruta).open("rb") as archivo_jpk:
+        return hashlib.file_digest(archivo_jpk, "sha256").hexdigest()
+
+
+def firma_ajuste(huella, intervalos, fijo):
+    parametros = (huella, configuracion_actual(), radio_esfera_um, poisson, modo_basal,
+                  intervalo_basal_um, sorted(intervalos.items()), fijo)
+    return hashlib.sha256(repr(parametros).encode()).hexdigest()
+
+
+def reutilizable(fila, huella):
+    if (not fila or fila.get("error") or fila.get("estado") not in ("correcto", "aviso")
+            or fila.get("metodo_hertz") != "conjunto" or fila.get("ting_metodo") not in ("A", "B")
+            or fila.get("configuracion") != configuracion_actual()
+            or fila.get("radio_um") != radio_esfera_um or fila.get("poisson") != poisson
+            or any(str(fila.get(k)).lower() != "true" for k in ("hertz_convergencia", "ting_convergencia"))):
+        return False
+    firma = fila.get("firma_ajuste")
+    return not firma or firma == firma_ajuste(huella, intervalos_guardados(fila), fila["ting_metodo"] == "A")
+
+
+def reconstruir_revision(fila, cfg, c, basal, zona, intervalos, avisos_lectura, avisos_base):
+    """Verificar los resultados antiguos sin huella contrastándolos con el JPK."""
+    h = modelos.Hertz(fila["hertz_E_Pa"], fila["hertz_cambio_nm"]*1e-9,
+                      fila["Fc_pN"]*1e-12, fila["hertz_RMSE_pN"], fila["pendiente_contacto_N_m"])
+    punta, altura, delta = modelos.geometria_contacto(c, h)
+    d, f = modelos.datos_aproximacion(c)
+    pred = modelos.modelo_conjunto(cfg, d[zona], h.E, h.cambio, h.offset, h.pendiente)
+    if not np.isclose(modelos.rmse_pN(f[zona]-pred), h.rmse, rtol=1e-9):
+        return None
+    fijo = fila["ting_metodo"] == "A"
+    ting, mascara = modelos.reproducir_ting(
+        c, punta, delta, cfg, h.offset, intervalos.get("ting"), fila["ting_E_1s_Pa"],
+        fila["beta"], fila["ting_cambio_nm"], fijo)
+    errores = modelos.errores_ting(c, ting, mascara)
+    limites = () if fila["hertz_limites"] == "ninguno" else tuple(fila["hertz_limites"].split(" | "))
+    avisos = tuple(a for a in fila["avisos"].split(" | ") if a and not a.startswith("Límites de Ting"))
+    rev = RevisionAFM(c, punta, altura, delta, zona, h, limites, intervalos, basal, avisos_lectura,
+                      avisos_base, avisos, ting if fijo else None, None if fijo else ting, ting,
+                      mascara, errores, ting.limites(cfg))
+    actuales = resultados_revision(rev)
+    for k in ("k_N_m", "base_desde_um", "base_hasta_um", "basal_RMSE_pN", "pendiente_basal_nN_um",
+              "offset_basal_nN", "fuerza_max_nN", "indentacion_max_um", "contacto_local_um",
+              "n_ajuste", "ting_muestras", "ting_contacto_um", "ting_RMSE_pN",
+              "ting_RMSE_aprox_pN", "ting_RMSE_retirada_pN"):
+        if not np.isclose(actuales[k], fila[k], rtol=1e-9, atol=1e-10):
+            return None
+    return rev
+
+
+def calcular_revision(ruta, cfg, intervalos, anterior=None, fuerza_esperada=None, contacto_fijo=False, guardada=None):
+    """Hertz usa altura absoluta de punta y Ting indentación respecto a Hertz, en µm."""
+    nueva_base = anterior is None or intervalos.get("basal") != anterior.intervalos.get("basal")
+    if anterior is None:
+        avisos = []
+        basal = dict(fecha="", fuerza_nominal_nN=fuerza_esperada)
+        basal["huella_jpk"] = huella_jpk(ruta)
+        datos = leer(ruta, avisos, basal)
+        basal.pop("fuerza_nominal_nN")
+        avisos_lectura = tuple(avisos)
+    else:
+        c = anterior.ciclo
+        datos = c.tiempo, c.z, c.original, c.k, c.aprox
+        avisos_lectura = anterior.avisos_lectura
+        basal = anterior.basal
+    if nueva_base:
+        avisos = list(avisos_lectura)
+        basal = basal.copy()
+        basal.pop("diferencia_basal_ret_menos_aprox_pN", None)
+        c = corregir_basal(datos, avisos, basal, intervalos.get("basal"))
+        avisos_base = tuple(avisos)
+    else:
+        avisos_base = anterior.avisos_base
+    previos = None
+    if nueva_base or intervalos.get("contacto") != anterior.intervalos.get("contacto"):
+        d, f = modelos.datos_aproximacion(c)
+        zona = np.ones(d.size, dtype=bool)
+        if "contacto" in intervalos:
+            bajo, alto = intervalos["contacto"]
+            punta = c.z[c.aprox] + c.flexion[c.aprox]
+            zona = (punta >= bajo) & (punta <= alto)
+        if reutilizable(guardada, basal["huella_jpk"]):
+            try:
+                previa = reconstruir_revision(guardada, cfg, c, basal, zona, intervalos,
+                                              avisos_lectura, avisos_base)
+            except (KeyError, TypeError, ValueError, FloatingPointError):
+                previa = None
+            if previa is not None:
+                return previa
+        h, limites, alertas = modelos.ajustar_conjunto(
+            replace(cfg, limite_contacto_nm=limite_hertz_nm), d, f, zona,
+            min_puntos_dominio, margen_dominio_nm, basal["basal_RMSE_pN"])
+        punta, altura, delta = modelos.geometria_contacto(c, h)
+        avisos = tuple("Revisión manual: " + mensaje for mensaje in alertas) + avisos_base
+    else:
+        h, punta, altura = anterior.hertz, anterior.punta, anterior.altura
+        delta, zona = anterior.delta, anterior.zona
+        limites, avisos = anterior.limites, anterior.avisos_hertz
+
+        if intervalos.get("ting") == anterior.intervalos.get("ting"):
+            previos = anterior.fijo, anterior.libre, anterior.mascara
+
+    fijo, libre, mascara = modelos.ajustar_ting(c, punta, delta, cfg, h.offset,
+                                               intervalos.get("ting"), contacto_fijo, previos)
+    ting = fijo if contacto_fijo else libre
+    errores = modelos.errores_ting(c, ting, mascara)
+    if not ting.convergencia or not np.isfinite(errores).all():
+        raise RuntimeError("Ting no convergió o produjo errores no finitos.")
+    return RevisionAFM(c, punta, altura, delta, zona, h, tuple(limites), dict(intervalos),
+                       basal, avisos_lectura, avisos_base, avisos, fijo, libre, ting, mascara,
+                       errores, ting.limites(cfg))
+
+
+def resultados_revision(rev, aceptada=True):
+    h = rev.hertz
+    delta = rev.delta[rev.ciclo.aprox][rev.zona]*1e6
+    ting = rev.ting
+    return dict(**rev.basal, ting_metodo="A" if ting.contacto_fijo else "B",
+                ting_intervalo="manual" if "ting" in rev.intervalos else "100 %",
+                ting_muestras=int(rev.mascara.sum()), ting_E_1s_Pa=ting.modulo, beta=ting.beta,
+                ting_cambio_nm=ting.cambio_nm, ting_contacto_um=rev.punta-ting.cambio_nm/1000,
+                ting_RMSE_pN=rev.errores[0], ting_RMSE_aprox_pN=rev.errores[1],
+                ting_RMSE_retirada_pN=rev.errores[2], ting_convergencia=ting.convergencia,
+                ting_limites=rev.limites_ting, radio_um=radio_esfera_um, poisson=poisson,
+                modo_basal="manual" if "basal" in rev.intervalos or modo_basal == "manual" else "automático",
+                modo_ajuste="manual" if "contacto" in rev.intervalos else "automático",
+                base_desde_um=rev.ciclo.limite_z, base_hasta_um=rev.ciclo.superior_z,
+                delta_min_um=delta.min(), delta_max_um=delta.max(), n_ajuste=int(rev.zona.sum()),
+                firma_ajuste=firma_ajuste(rev.basal["huella_jpk"], rev.intervalos, ting.contacto_fijo),
+                configuracion=configuracion_actual(), indentacion_max_um=rev.delta.max()*1e6,
+                hertz_E_Pa=h.E, hertz_RMSE_pN=h.rmse,
+                hertz_cambio_nm=h.cambio*1e9,
+                contacto_local_um=rev.punta, altura_contacto_um=rev.altura,
+                Fc_pN=h.offset*1e12, metodo_hertz="conjunto",
+                pendiente_contacto_N_m=h.pendiente, hertz_convergencia=True,
+                hertz_limites=" | ".join(rev.limites) or "ninguno",
+                revision_hertz="aceptada" if aceptada else "", **campos_intervalos(rev.intervalos))
+
+
+def cargar_revision(ruta, cfg, fuerza_esperada=None, fila=None):
+    if fila is None:
+        fila = buscar_revision(ruta) or {}
+    rev = calcular_revision(ruta, cfg, intervalos_guardados(fila), fuerza_esperada=fuerza_esperada,
+                            contacto_fijo=fila.get("ting_metodo") == "A", guardada=fila)
+    return rev, fila.get("revision_hertz") == "aceptada"
+
+
+def analizar_medida(ruta, cfg, avisos, registro=None, guardada=None):
+    """Compartir los mismos modelos e intervalos que la revisión interactiva."""
+    rev, guardado = cargar_revision(ruta, cfg, (registro or {}).get("fuerza_nominal_nN"), guardada)
+    avisos.extend(rev.avisos)
     if registro is not None:
-        registro.update(indentacion_max_um=delta.max()*1e6, hertz_E_Pa=h.E,
-                        hertz_cambio_nm=h.cambio*1e9, hertz_contacto_um=contacto,
-                        hertz_RMSE_pN=h.rmse, hertz_convergencia=True,
-                        hertz_limites=" | ".join(a for a in avisos if "Hertz" in a) or "ninguno")
-    variantes, mascara = modelos.ajustar_ting(c, contacto, delta, cfg, informes)
-    if registro is not None:
-        ting = variantes[2]
-        global_pN, aprox, retirada = modelos.errores_ting(c, ting, mascara)
-        limites = ting.limites(cfg)
-        registro.update(ting_E_1s_Pa=ting.modulo, beta=ting.beta,
-                        ting_cambio_nm=ting.cambio_nm,
-                        ting_contacto_um=contacto-ting.cambio_nm/1000,
-                        ting_RMSE_pN=global_pN, ting_RMSE_aprox_pN=aprox,
-                        ting_RMSE_retirada_pN=retirada, ting_convergencia=ting.convergencia,
-                        ting_limites=limites)
-        if limites != "ninguno":
-            avisos.append(f"Límites de Ting: {limites}")
-        if not ting.convergencia:
-            avisos.extend(str(info[0]) for info in informes)
-    return c, contacto, delta, h, variantes, mascara, informes
+        registro["id_medida"] = id_medida(ruta)
+        registro.update(resultados_revision(rev, aceptada=bool(guardado)))
+    return rev.ciclo, rev.punta, rev.delta, rev.hertz, rev.ting, rev.mascara
 
 
 def habilitada(fila):
     return (fila["valida_protocolo"] == "sí" and fila["incluir_analisis"] == "sí"
             and fila["excluir_manual"].strip().casefold() not in {"sí", "si", "1", "true"}
-            and (not solo_validas or fila.get("estado_revision", "").strip().casefold() == "válida"))
-
-
-def rutas_validas():
-    with (datos_afm / "inventario_afm.csv").open(encoding="utf-8-sig", newline="") as f:
-        return {Path(r["ruta_original"]) for r in csv.DictReader(f) if habilitada(r)}
+            and fila.get("estado_revision", "").strip().casefold() == "válida")
 
 
 def analizar_individual(cfg):
-    if solo_validas and archivo not in rutas_validas():
+    if archivo not in {Path(r["ruta_original"]) for r in seleccionar_repeticiones()}:
         raise ValueError("El archivo no está habilitado con revisión manual válida.")
     avisos = []
     fila = dict(archivo=archivo.name, fecha="", fuerza_nominal_nN=None) if guardar_resultados else None
-    c, contacto, delta, h, variantes, mascara, informes = analizar_medida(archivo, cfg, avisos, fila)
-    for informe in informes:
-        print(*informe)
+    c, contacto, delta, h, ting, mascara = analizar_medida(archivo, cfg, avisos, fila)
     print(archivo.name)
     print(f"Máximos: {c.fuerza.max():.3f} nN | {delta.max()*1e6:.4f} µm")
-    print(f"Hertz: {h.E:.2f} Pa | RMSE {h.rmse:.2f} pN | contacto {contacto:.6f} µm")
+    print(f"Hertz: {h.E:.2f} Pa | RMSE {h.rmse:.2f} pN | contacto conjunto {contacto:.6f} µm")
     print(f"RMSE en pN sobre {mascara.sum()} puntos comunes | E a 1 s | dc positivo hacia la muestra")
-    print("Modelo    E(Pa)    beta   dc(nm)   F0(pN)   Global   Aprox.  Retirada  Conv.  Límites")
-    for i, modelo in variantes.items():
-        global_pN, aprox, retirada = modelos.errores_ting(c, modelo, mascara)
-        estado = "Sí" if modelo.convergencia else "No"
-        print(f"Ting {i} {modelo.modulo:8.2f} {modelo.beta:7.5f} {modelo.cambio_nm:8.2f} "
-              f"{modelo.offset_pN:8.2f} {global_pN:8.2f} {aprox:8.2f} {retirada:9.2f} "
-              f"{estado:>5}   {modelo.limites(cfg)}")
+    global_pN, aprox, retirada = modelos.errores_ting(c, ting, mascara)
+    print(f"Ting {'A' if ting.contacto_fijo else 'B'}   E1 {ting.modulo:.2f} Pa   "
+          f"beta {ting.beta:.5f}   dc {ting.cambio_nm:+.2f} nm   "
+          f"RMSE global/aprox./retirada {global_pN:.2f} / {aprox:.2f} / {retirada:.2f}")
     for aviso in avisos:
         print("Aviso:", aviso)
     if mostrar_figuras or (guardar_resultados and guardar_figuras_individuales):
-        figuras = representar(c, contacto, delta, h, variantes, mascara, cfg, archivo)
+        figuras = representar(c, contacto, delta, h, ting, mascara, cfg, archivo)
         if guardar_resultados and guardar_figuras_individuales:
-            guardar_individuales(figuras, archivo, fila)
+            guardar_individuales(figuras, archivo)
         terminar_figuras(figuras)
     if guardar_resultados:
         fila.update(avisos=" | ".join(avisos), fuerza_nominal_nN=fila.get("setpoint_nN"))
-        guardar_csv([fila])
+        guardar_tabla([fila])
 
 
-# Validación por lotes
-
-CAMPOS = """
-archivo fecha celula estado error avisos setpoint_nN k_N_m fuerza_max_nN indentacion_max_um
-offset_basal_nN pendiente_basal_nN_um diferencia_basal_ret_menos_aprox_pN contacto_inicial_um
-hertz_cambio_nm hertz_contacto_um hertz_E_Pa hertz_RMSE_pN hertz_convergencia hertz_limites
-ting_cambio_nm ting_contacto_um ting_E_1s_Pa beta ting_RMSE_pN ting_RMSE_aprox_pN
-ting_RMSE_retirada_pN ting_convergencia ting_limites figura_preprocesamiento figura_modelos
-""".split()
+# Un registro por ruta JPK relativa. Los intervalos vacíos indican selección automática.
+ETAPAS = ("basal", "contacto", "ting")
 
 
-def guardar_csv(filas):
-    if not guardar_resultados:
-        return
+def id_medida(ruta):
+    return Path(ruta).relative_to(datos_afm).as_posix()
+
+
+def campos_intervalos(intervalos):
+    return {f"{etapa}_{extremo}_um": valor for etapa in ETAPAS
+            for extremo, valor in zip(("min", "max"), intervalos.get(etapa, ("", "")))}
+
+
+def intervalos_guardados(fila):
+    return {e: (float(fila[e+"_min_um"]), float(fila[e+"_max_um"]))
+            for e in ETAPAS if fila.get(e+"_min_um") not in (None, "")
+            and (e == "basal" or fila.get("metodo_hertz") == "conjunto")}
+
+
+# Libro único. Las claves internas son independientes del orden de las columnas.
+RESUMEN = {
+    "linea_celular": "Línea celular",
+    "celula": "Célula",
+    "fuerza_nominal_nN": "Fuerza nominal (nN)",
+    "repeticion": "Repetición",
+    "fuerza_max_nN": "Fuerza máxima (nN)",
+    "indentacion_max_um": "Indentación máxima (µm)",
+    "hertz_E_Pa": "E Hertz (Pa)",
+    "ting_E_1s_Pa": "E Ting a 1 s (Pa)",
+    "beta": "Beta",
+    "hertz_RMSE_pN": "RMSE Hertz (pN)",
+    "ting_RMSE_pN": "RMSE Ting (pN)",
+    "revision_hertz": "Estado de revisión",
+    "id_medida": "ID de medida",
+}
+
+TECNICA = {
+    "k_N_m": "Constante k (N/m)",
+    "sensibilidad_nm_V": "Sensibilidad (nm/V)",
+    "radio_um": "Radio de esfera (µm)",
+    "poisson": "Poisson",
+    "base_desde_um": "Altura basal mín. (µm)",
+    "base_hasta_um": "Altura basal máx. (µm)",
+    "pendiente_basal_nN_um": "Pendiente basal (nN/µm)",
+    "offset_basal_nN": "Offset basal (nN)",
+    "basal_RMSE_pN": "RMSE basal (pN)",
+    "diferencia_basal_ret_menos_aprox_pN": "Retirada − aprox. basal (pN)",
+    "contacto_local_um": "Contacto absoluto (µm)",
+    "Fc_pN": "Fuerza residual Fc (pN)",
+    "pendiente_contacto_N_m": "Pendiente de recta (N/m)",
+    "delta_min_um": "Indentación mín. (µm)",
+    "delta_max_um": "Indentación máx. (µm)",
+    "n_ajuste": "Muestras ajustadas",
+    "ting_contacto_um": "Contacto Ting (µm)",
+    "ting_RMSE_aprox_pN": "RMSE Ting aprox. (pN)",
+    "ting_RMSE_retirada_pN": "RMSE Ting retirada (pN)",
+    "avisos": "Avisos",
+    "error": "Errores",
+}
+
+INTERNOS = {
+    "huella_jpk": "SHA-256 del archivo JPK",
+    "firma_ajuste": "Huella de datos y configuración",
+    "ting_metodo": "Ting A fijo / B libre",
+    "ting_intervalo": "Intervalo Ting",
+    "ting_min_um": "Ting mín. respecto a Hertz (µm)",
+    "ting_max_um": "Ting máx. respecto a Hertz (µm)",
+    "ting_muestras": "Muestras de Ting",
+    "fecha": "Fecha",
+    "protocolo": "Protocolo",
+    "archivo": "Archivo original",
+    "fecha_hora_jpk": "Fecha y hora JPK",
+    "setpoint_nN": "Consigna (nN)",
+    "setpoint_V": "Consigna (V)",
+    "modo_basal": "Selección basal",
+    "basal_min_um": "Basal manual mín. (µm)",
+    "basal_max_um": "Basal manual máx. (µm)",
+    "modo_ajuste": "Selección de ajuste",
+    "contacto_min_um": "Punta manual mín. (µm)",
+    "contacto_max_um": "Punta manual máx. (µm)",
+    "metodo_hertz": "Método Hertz",
+    "contacto_inicial_um": "Cruce inicial (µm)",
+    "altura_contacto_um": "Altura medida en contacto (µm)",
+    "hertz_cambio_nm": "Cambio de contacto Hertz (nm)",
+    "hertz_convergencia": "Convergencia Hertz",
+    "hertz_limites": "Límites Hertz",
+    "ting_cambio_nm": "Cambio de contacto Ting (nm)",
+    "ting_convergencia": "Convergencia Ting",
+    "ting_limites": "Límites Ting",
+    "estado": "Estado del análisis",
+    "configuracion": "Configuración del procesamiento",
+}
+
+FORMATOS = {
+    "fuerza_nominal_nN": "0.0", "fuerza_max_nN": "0.000", "indentacion_max_um": "0.000",
+    "delta_min_um": "0.000", "delta_max_um": "0.000", "beta": "0.0000",
+    "contacto_local_um": "0.00000", "ting_contacto_um": "0.00000",
+    "pendiente_contacto_N_m": "0.00E+00",
+}
+
+
+def _leer_libro(ruta):
+    """Relacionar por ID aun cuando Excel haya ordenado cada hoja de forma distinta."""
+    libro = load_workbook(ruta, read_only=True)
+    try:
+        datos = {}
+        claves = {titulo: k for k, titulo in (RESUMEN | TECNICA | INTERNOS).items()}
+        for nombre in ("Resultados", "Procesamiento"):
+            filas = iter(libro[nombre].values)
+            columnas = [claves.get(t, t) for t in next(filas, ())]
+            if "id_medida" not in columnas or len(set(columnas)) != len(columnas):
+                raise ValueError(f"Encabezados incorrectos en {nombre}.")
+            ids = set()
+            for valores in filas:
+                if all(v is None for v in valores):
+                    continue
+                fila = dict(zip(columnas, ("" if v is None else v for v in valores)))
+                clave = fila["id_medida"]
+                if not clave or clave in ids or (nombre == "Procesamiento" and clave not in datos):
+                    raise ValueError(f"ID ausente, desconocido o repetido en {nombre}: {clave}")
+                ids.add(clave)
+                if isinstance(fila.get("fecha"), datetime):
+                    fila["fecha"] = fila["fecha"].date().isoformat()
+                # Los campos repetidos en Procesamiento solo facilitan la lectura.
+                if nombre == "Procesamiento":
+                    fila = {k: v for k, v in fila.items() if k not in RESUMEN}
+                datos.setdefault(clave, {}).update(fila)
+            if ids != datos.keys():
+                raise ValueError("Las hojas no contienen las mismas medidas.")
+        return list(datos.values())
+    finally:
+        libro.close()
+
+
+def leer_resultados():
+    ruta = salida / "resultados.xlsx"
+    return _leer_libro(ruta) if ruta.exists() else []
+
+
+def _escribir_hoja(hoja, campos, filas, color):
+    hoja.append(list(campos.values()))
+    hoja.freeze_panes = "A2"
+    hoja.sheet_view.showGridLines = False
+    hoja.row_dimensions[1].height = 32
+    for celda, k in zip(hoja[1], campos):
+        celda.font = Font(bold=True, color="FFFFFF")
+        celda.fill = PatternFill("solid", fgColor=color)
+        celda.alignment = Alignment(vertical="center", horizontal="center", wrap_text=True)
+        hoja.column_dimensions[celda.column_letter].hidden = k not in RESUMEN and k not in TECNICA
+        ancho = max(len(str(f.get(k, ""))) for f in filas) if filas else 0
+        hoja.column_dimensions[celda.column_letter].width = max(
+            15, min(22, len(celda.value)+6), min(65, ancho+3) if k in
+            {"id_medida", "archivo", "fecha_hora_jpk", "avisos", "error", "configuracion"} else 0)
+    alineacion = Alignment(wrap_text=False, vertical="center")
+    for i, fila in enumerate(filas, 2):
+        hoja.row_dimensions[i].height = 18
+        for j, k in enumerate(campos, 1):
+            celda = hoja.cell(i, j)
+            celda.alignment = alineacion
+            if i % 2 == 0:
+                celda.fill = PatternFill("solid", fgColor="EAF3F6")
+            celda.number_format = FORMATOS.get(
+                k, "0.00" if k.endswith(("_Pa", "_pN")) else "General")
+            valor = fila.get(k)
+            if valor is None or valor == "":
+                continue
+            if k == "fecha":
+                celda.value = date.fromisoformat(str(valor)[:10])
+                celda.number_format = "dd/mm/yyyy"
+            elif k == "repeticion":
+                celda.value = str(valor).zfill(4)
+            elif k in {"celula", "n_ajuste", "ting_muestras"} and str(valor).isdigit():
+                celda.value = int(valor)
+            elif k.endswith(("_Pa", "_um", "_nN", "_pN", "_nm", "_V", "_N_m")) or k in {"beta", "poisson"}:
+                # Escribir el decimal de ida y vuelta como número XML, sin redondear a la vista.
+                numero = float(valor)
+                if not np.isfinite(numero):
+                    raise ValueError(f"Valor no finito en {k}.")
+                celda.value = repr(numero)
+                celda.data_type = "n"
+                if celda.number_format == "General":
+                    celda.number_format = "0.000000"
+            else:
+                celda.value = str(valor)
+                celda.data_type = "s"
+    hoja.auto_filter.ref = hoja.dimensions
+
+
+def _publicar_libro(filas):
+    """Validar la copia temporal antes de sustituir el último libro válido."""
+    libro = Workbook()
+    libro.active.title = "Resultados"
+    extras = {k: k for f in filas for k, v in f.items()
+              if k not in RESUMEN and k not in TECNICA and k not in INTERNOS and v not in ("", None)}
+    _escribir_hoja(libro.active, RESUMEN, filas, "17466A")
+    identificacion = {k: RESUMEN[k] for k in ("linea_celular", "celula", "fuerza_nominal_nN", "repeticion")}
+    campos = identificacion | TECNICA | INTERNOS | extras | {"id_medida": RESUMEN["id_medida"]}
+    _escribir_hoja(libro.create_sheet("Procesamiento"), campos, filas, "10665F")
     salida.mkdir(exist_ok=True)
-    campos = ["repeticion", "fecha_hora_jpk", "linea_celular", "protocolo", "fuerza_nominal_nN"]
-    with (salida / "resultados.csv").open("w", encoding="utf-8-sig", newline="") as f:
-        tabla = csv.DictWriter(f, fieldnames=campos + CAMPOS)
-        tabla.writeheader()
-        tabla.writerows(filas)
-    print(f"Resultados en {salida}")
+    with NamedTemporaryFile(dir=salida, suffix=".xlsx", delete=False) as tmp:
+        temporal = Path(tmp.name)
+    try:
+        libro.save(temporal)
+        recuperadas = _leer_libro(temporal)
+        if len(recuperadas) != len(filas):
+            raise ValueError("Número de medidas incorrecto al verificar el libro.")
+        for original, copia in zip(filas, recuperadas):
+            for k, valor in original.items():
+                esperado = "" if valor is None else str(valor)
+                if k == "repeticion" and esperado:
+                    esperado = esperado.zfill(4)
+                real = copia.get(k, "")
+                if isinstance(real, (int, float)) and float(valor) == real:
+                    continue
+                if str(real) != esperado:
+                    raise ValueError(f"El libro no conserva {k} en {original['id_medida']}.")
+        temporal.replace(salida / "resultados.xlsx")
+    finally:
+        temporal.unlink(missing_ok=True)
 
 
-def guardar_individuales(figuras, ruta, fila):
+def buscar_revision(ruta):
+    clave = id_medida(ruta)
+    return next((r for r in leer_resultados() if r.get("id_medida") == clave), None)
+
+
+def actualizar_resultados(filas):
+    """Actualizar ambas hojas mediante la ruta relativa única del JPK."""
+    previas = leer_resultados()
+    with (datos_afm / "inventario_afm.csv").open(encoding="utf-8-sig", newline="") as f:
+        inventario = {id_medida(r["ruta_original"]): r for r in csv.DictReader(f)}
+    for entrada in filas:
+        fila = entrada.copy()
+        clave = fila["id_medida"]
+        meta = inventario.get(clave, {})
+        for k in ("sensibilidad_nm_V", "setpoint_V", "celula", "linea_celular",
+                  "repeticion", "fecha_hora_jpk", "protocolo"):
+            if k in meta:
+                fila.setdefault(k, meta[k])
+        coincidencias = [i for i, r in enumerate(previas) if r["id_medida"] == clave]
+        if coincidencias:
+            i = coincidencias[0]
+            if fila.get("error") and previas[i].get("hertz_E_Pa"):
+                continue
+            anterior = previas[i]
+            previas[i] = {**anterior, "error": "", **fila}
+        else:
+            previas.append(fila)
+    _publicar_libro(previas)
+
+
+def guardar_tabla(filas):
+    if guardar_resultados:
+        actualizar_resultados(filas)
+        print(f"Resultados en {salida}")
+
+
+def guardar_individuales(figuras, ruta):
     salida.mkdir(exist_ok=True)
     for figura, tipo in zip(figuras, ("preprocesamiento", "modelos")):
         nombre = f"{ruta.stem}_{tipo}.png"
         figura.savefig(salida / nombre)
-        fila[f"figura_{tipo}"] = nombre
 
 
 def terminar_figuras(figuras):
@@ -402,37 +789,19 @@ def terminar_figuras(figuras):
             plt.close(figura)
 
 
-def seleccionar_medidas(carpeta, fecha):
-    """Una repetición por célula y ronda. No se entra en subcarpetas como Pruebas."""
-    patron = re.compile(fecha.strftime(r"%Y\.%d\.%m") + r"_MCF7_(\d+)_3nN-(\d+)\.jpk-force", re.I)
-    grupos = defaultdict(list)
-    permitidas = rutas_validas() if solo_validas else None
-    for ruta in carpeta.iterdir():
-        coincidencia = patron.fullmatch(ruta.name)
-        if coincidencia and ruta.is_file() and (permitidas is None or ruta in permitidas):
-            celula, repeticion = map(int, coincidencia.groups())
-            grupos[celula].append((repeticion, ruta))
-    series = [sorted(grupos[num]) for num in sorted(grupos)]
-    for ronda in zip_longest(*series):
-        for celula, medida in zip(sorted(grupos), ronda):
-            if medida is not None:
-                yield celula, medida[1]
-
-
-def procesar_lote(ruta, fila, cfg):
-    curva = None
+def procesar_lote(ruta, fila, cfg, guardada):
+    fila["id_medida"] = id_medida(ruta)
     avisos = []
     anteriores = set(plt.get_fignums())
     with warnings.catch_warnings(record=True) as capturadas:
         warnings.simplefilter("always")
         try:
-            c, contacto, delta, h, variantes, mascara, _ = analizar_medida(ruta, cfg, avisos, fila)
-            curva = (delta*1e6, c.fuerza, c.aprox)
+            c, contacto, delta, h, ting, mascara = analizar_medida(ruta, cfg, avisos, fila, guardada)
             if guardar_resultados and guardar_figuras_individuales:
-                figuras = representar(c, contacto, delta, h, variantes, mascara, cfg, ruta)
-                guardar_individuales(figuras, ruta, fila)
+                figuras = representar(c, contacto, delta, h, ting, mascara, cfg, ruta)
+                guardar_individuales(figuras, ruta)
             if not fila["ting_convergencia"]:
-                fila["error"] = "Ting 2 no convergió."
+                fila["error"] = "Ting no convergió."
         except (Exception, AFMFileFormatError, MissingMetaDataError) as error:
             # Aislar el fallo de esta medida sin interrumpir las siguientes.
             fila["error"] = f"{type(error).__name__}: {error}"
@@ -442,41 +811,28 @@ def procesar_lote(ruta, fila, cfg):
     avisos.extend(str(w.message) for w in capturadas)
     fila["avisos"] = " | ".join(dict.fromkeys(avisos))
     fila["estado"] = "fallo" if fila.get("error") else ("aviso" if avisos else "correcto")
-    return curva
 
 
 def validar_lotes(cfg):
+    """Muestrear las curvas aceptadas por día, dando prioridad a células distintas."""
     filas = []
-    total = Counter()
-    for dia in ("02.12.26", "03.12.26"):
-        cantidad = archivos_por_dia[dia]
+    medidas = seleccionar_repeticiones()
+    guardadas = {r["id_medida"]: r for r in leer_resultados()}
+    for dia, cantidad in archivos_por_dia.items():
         if not isinstance(cantidad, int) or cantidad < 0:
             raise ValueError(f"Número de archivos no válido para {dia}.")
-        if not cantidad:
-            continue
-        fecha = datetime.strptime(dia, "%d.%m.%y")
-        carpeta = datos_afm / f"MCF7_Fuerza_{dia}"
-        try:
-            seleccion = list(seleccionar_medidas(carpeta, fecha))[:cantidad]
-            if not seleccion:
-                raise FileNotFoundError("No hay medidas estándar de 3 nN.")
-        except OSError as error:
-            filas.append(dict(archivo=carpeta.name, fecha=fecha.date(),
-                                estado="fallo", error=str(error)))
-            total["fallo"] += 1
-            continue
-        for celula, ruta in seleccion:
-            fila = dict(archivo=ruta.name, fecha=fecha.date(), celula=celula,
-                        linea_celular="MCF7", protocolo="normal", fuerza_nominal_nN=3.)
-            procesar_lote(ruta, fila, cfg)
-            filas.append(fila)
-            total[fila["estado"]] += 1
-    guardar_csv(filas)
+        iso = datetime.strptime(dia, "%d.%m.%y").date().isoformat()
+        grupo = [m for m in medidas if m["fecha_adquisicion"] == iso]
+        orden = sorted(grupo, key=lambda m: (int(m["repeticion"]), int(m["celula"])))
+        seleccion = {m["ruta_original"] for m in orden[:cantidad]}
+        for medida in grupo:
+            if medida["ruta_original"] in seleccion:
+                filas.append(procesar_inventariada(medida, cfg, guardadas))
+    guardar_tabla(filas)
+    total = Counter(f["estado"] for f in filas)
     print(f"Correctos sin avisos: {total['correcto']} | Con avisos: {total['aviso']} | "
           f"Fallidos: {total['fallo']}")
 
-
-# Repeticiones de una misma célula
 
 PARAMETROS = (
     ("hertz_E_Pa", "Young de Hertz (Pa)", "hertz_convergencia"),
@@ -485,52 +841,41 @@ PARAMETROS = (
 )
 
 
-def seleccionar_repeticiones(recuento=None):
-    fecha = datetime.strptime(fecha_repeticiones, "%d/%m/%Y").date().isoformat()
-    if protocolo != "normal":
+def seleccionar_repeticiones(recuento=None, filtros=None):
+    criterios = filtros or (fecha, linea_celular, celula, fuerza_nominal_nN, protocolo)
+    if criterios[-1] != "normal":
         raise ValueError("El procesamiento actual solo admite ciclos normales sin pausa.")
     with (datos_afm / "inventario_afm.csv").open(encoding="utf-8-sig", newline="") as f:
-        grupo = [
-            r for r in csv.DictReader(f)
-            if r["fecha_adquisicion"] == fecha and r["linea_celular"] == linea_celular
-            and r["celula"] == str(celula) and r["protocolo"] == protocolo
-            and r["numero_segmentos"] == "2" and r["tipos_segmentos"] == "extend | retract"
-            and r["fuerza_metadatos_nN"] and float(r["fuerza_metadatos_nN"]) == fuerza_nominal_nN
-        ]
+        grupo = filtrar_medidas(csv.DictReader(f), *criterios)
     if recuento is not None:
         recuento.update(r.get("estado_revision", "").strip().casefold() for r in grupo)
     medidas = [r for r in grupo if habilitada(r)]
     if not medidas:
-        raise ValueError("El inventario no contiene repeticiones habilitadas para esta selección.")
-    if all(r["criterio_orden"] == "fecha_hora_jpk" for r in medidas):
-        return sorted(medidas, key=lambda r: datetime.fromisoformat(r["fecha_hora_jpk"]))
-    return sorted(medidas, key=lambda r: int(r["repeticion"]))
+        raise ValueError("No hay medidas habilitadas con revisión visual válida.")
+    return medidas
 
 
-def representar_repeticiones(filas, curvas, titulo):
-    fig_curvas, ejes = plt.subplots(1, 2, figsize=(13, 5), sharey=True, layout="constrained")
-    fig_curvas.suptitle(titulo)
-    colores = plt.colormaps["viridis"](np.linspace(.08, .9, len(filas)))
-    for fila, curva, color in zip(filas, curvas, colores):
-        if curva is None:
-            continue
-        delta_um, fuerza_nN, aprox = curva
-        for eje, rama in zip(ejes, (aprox, ~aprox)):
-            eje.plot(delta_um[rama], fuerza_nN[rama], color=color, label=fila["repeticion"])
-    for eje, rama in zip(ejes, ("Aproximación", "Retirada")):
-        eje.set(title=rama, xlabel="Indentación (µm)")
-        eje.axhline(0, color="gray", ls="--", lw=.8)
-        if any(c is not None for c in curvas):
-            eje.legend(title="Repetición", fontsize=8)
-        else:
-            eje.text(.5, .6, "Sin curvas disponibles", transform=eje.transAxes, ha="center")
-    ejes[0].set_ylabel("Fuerza corregida (nN)")
+def procesar_inventariada(medida, cfg, guardadas):
+    ruta = Path(medida["ruta_original"])
+    fila = {k: medida[k] for k in ("celula", "repeticion", "fecha_hora_jpk", "linea_celular", "protocolo")}
+    fila.update(archivo=ruta.name, fecha=medida["fecha_adquisicion"],
+                fuerza_nominal_nN=float(medida["fuerza_metadatos_nN"]))
+    guardada = guardadas.get(id_medida(ruta), {})
+    # Los libros anteriores sin firma se validan contra la curva antes de reutilizarlos.
+    if guardada.get("firma_ajuste") and not (guardar_resultados and guardar_figuras_individuales):
+        try:
+            if reutilizable(guardada, huella_jpk(ruta)):
+                return guardada | fila
+        except OSError:
+            pass  # El procesamiento normal registrará el error de lectura de esta medida.
+    procesar_lote(ruta, fila, cfg, guardada)
+    return fila
 
-    fig, ejes = plt.subplots(1, 3, figsize=(15, 4.5), layout="constrained")
-    fig.suptitle(titulo)
-    indices = [int(f["repeticion"]) for f in filas]
+
+def mostrar_estadisticas(filas):
+    """Resumen de los ajustes convergentes de cada parámetro."""
     print("Parámetro             n       Media      DE      CV (%)")
-    for eje, (clave, nombre, convergencia) in zip(ejes, PARAMETROS):
+    for clave, nombre, convergencia in PARAMETROS:
         serie = np.array([r[clave] if r.get(convergencia) else np.nan for r in filas])
         valores = serie[np.isfinite(serie)]
         n = len(valores)
@@ -538,107 +883,33 @@ def representar_repeticiones(filas, curvas, titulo):
         de = valores.std(ddof=1) if n > 1 else np.nan
         cv = 100*de/media if media != 0 else np.nan
         print(f"{nombre:<21} {n:2d} {media:10.5g} {de:9.5g} {cv:8.2f}")
-        eje.plot(indices, serie, color="0.6", zorder=1)
-        eje.scatter(indices, serie, c=colores, s=50, zorder=2)
-        eje.set(title=nombre, xlabel="Repetición")
-        eje.set_xticks(indices, [r["repeticion"] for r in filas], rotation=30)
-        eje.grid(axis="y", alpha=.25)
-    if guardar_resultados:
-        fig_curvas.savefig(salida / "curvas.png", dpi=160)
-        fig.savefig(salida / "parametros.png", dpi=160)
-    terminar_figuras((fig_curvas, fig))
 
 
 def analizar_repeticiones(cfg):
     revision = Counter()
     medidas = seleccionar_repeticiones(revision)
-    titulo = f"{linea_celular} · Célula {celula} · {fecha_repeticiones} · {fuerza_nominal_nN:g} nN · {protocolo}"
-    filas, curvas = [], []
-    for medida in medidas:
-        ruta = Path(medida["ruta_original"])
-        fila = dict(archivo=ruta.name, fecha=medida["fecha_adquisicion"], celula=celula,
-                    repeticion=medida["repeticion"], fecha_hora_jpk=medida["fecha_hora_jpk"],
-                    linea_celular=linea_celular, protocolo=protocolo, fuerza_nominal_nN=fuerza_nominal_nN)
-        curvas.append(procesar_lote(ruta, fila, cfg))
-        filas.append(fila)
+    titulo = f"{linea_celular} · {fuerza_nominal_nN:g} nN · {protocolo}"
+    guardadas = {r["id_medida"]: r for r in leer_resultados()}
+    filas = [procesar_inventariada(m, cfg, guardadas) for m in medidas]
     fallos = sum(r["estado"] == "fallo" for r in filas)
     print(titulo)
-    print(f"Aceptadas: {revision['válida']} | Descartadas: {revision['descartada']} | "
+    print(f"Aceptadas: {len(medidas)} | Descartadas: {revision['descartada']} | "
           f"Analizadas: {len(filas)-fallos} | Fallos: {fallos}")
-    print("Rep.   Hertz (Pa)   Ting 1 s (Pa)     beta    RMSE Hertz/Ting (pN)")
+    print("Fecha       Cél. Rep.   Hertz (Pa)   Ting 1 s (Pa)     beta    RMSE Hertz/Ting (pN)")
     for r in filas:
-        if "Revisión manual" in r["avisos"]:
-            print(r["repeticion"], r["avisos"])
+        etiqueta = f"{r['fecha']} {str(r['celula']):>4} {r['repeticion']}"
         if r["estado"] == "fallo":
-            print(f"{r['repeticion']}   {r['error']}")
+            print(f"{etiqueta}   {r['error']}")
             continue
-        print(f"{r['repeticion']}   {r['hertz_E_Pa']:10.2f}   {r['ting_E_1s_Pa']:13.2f}   "
+        print(f"{etiqueta}   {r['hertz_E_Pa']:10.2f}   {r['ting_E_1s_Pa']:13.2f}   "
               f"{r['beta']:.5f}    {r['hertz_RMSE_pN']:7.2f} / {r['ting_RMSE_pN']:.2f}")
-    guardar_csv(filas)
-    representar_repeticiones(filas, curvas, titulo)
-
-
-# Comparación de contactos, independiente del análisis habitual
-
-def estudiar_contactos(cfg):
-    if modo_basal != "automatico" or suavizar_contacto:
-        raise ValueError("El ensayo requiere basal automática y cruce sin suavizar.")
-    if (fecha_repeticiones, linea_celular, celula, fuerza_nominal_nN, protocolo, solo_validas) != (
-            "02/12/2026", "MCF7", 1, 3., "normal", True):
-        raise ValueError("Ensayo limitado a las curvas válidas de MCF7 1 del 02/12/2026 a 3 nN.")
-    medidas = seleccionar_repeticiones()
-    if [r["repeticion"] for r in medidas] != ["0000", "0001", "0003", "0004"]:
-        raise ValueError("La selección de revisión ha cambiado. Revisar el conjunto del ensayo.")
-    dz, de = modelos.validar_dos_dominios(cfg)
-    print(f"Validación sintética: errores máximos de contacto {dz:.3f} nm y módulo {de:.3f} %.")
-    fig, ejes = plt.subplots(2, 2, figsize=(14, 8), layout="constrained")
-    fig.suptitle("MCF7 · Célula 1 · 02/12/2026 · 3 nN   |   Contacto en aproximación")
-    print("RMSE sobre toda la aproximación. Diferencias de altura: estimado menos referencia.")
-    print("Rep. Modelo          z0 (µm)  zc (µm)  Δz0 (nm)  E (Pa)  F0 (pN)  RMSE (pN)  Conv. / límites")
-    for medida, eje in zip(medidas, ejes.flat):
-        rep = medida["repeticion"]
-        avisos = []
-        try:
-            ciclo, inicio = leer(Path(medida["ruta_original"]), avisos)
-        except (ValueError, RuntimeError, OSError, AFMFileFormatError, MissingMetaDataError) as error:
-            print(rep, error)
-            eje.set_title(f"Repetición {rep} · revisión necesaria")
-            continue
-        for aviso in avisos:
-            if "Revisión manual" in aviso:
-                print(rep, aviso)
-        # Una única corrección para los dos ajustes. El eje z + flexión permite
-        # leer directamente zc en el inicio de la indentación de cada modelo.
-        a = ciclo.aprox
-        x = ciclo.z[a] + ciclo.flexion[a]
-        z0 = ciclo.contacto
-        ajustes = modelos.comparar_contactos(ciclo, inicio, cfg)
-        posiciones = [z0]
-        for _, h, _, _ in ajustes:
-            if h is not None:
-                posiciones.append(z0-h.cambio*1e6)
-        zona = (x >= min(posiciones)-.16) & (x <= max(posiciones)+.16)
-        eje.plot(x[zona], ciclo.fuerza[a][zona]*1000, color="0.55", lw=1, label="Datos")
-        eje.axhline(0, color="0.6", lw=.8, ls=":")
-        eje.axvline(z0, color="#242424", ls=":", lw=1.8, label="Cruce inicial")
-        for (nombre, h, pred, estado), color, estilo in zip(
-                ajustes, ("#1664ad", "#d34a18"), ("-", "--")):
-            if h is None:
-                print(rep, nombre, estado)
-                continue
-            zc = z0-h.cambio*1e6
-            print(f"{rep} {nombre:13} {z0:8.5f} {zc:8.5f} {-h.cambio*1e9:9.2f} "
-                  f"{h.E:8.2f} {h.offset*1e12:8.2f} {h.rmse:10.2f}  {estado}")
-            eje.plot(x[zona], pred[zona]*1000, color=color, ls=estilo, lw=2, label=nombre)
-            eje.axvline(zc, color=color, ls=estilo, lw=1.2)
-            eje.scatter(zc, h.offset*1e12, color=color, s=35, zorder=5)
-        if len(posiciones) == 3:
-            print(f"     Dos dominios − Hertz actual: {(posiciones[2]-posiciones[1])*1000:+.2f} nm")
-        eje.invert_xaxis()
-        eje.set(title=f"Repetición {rep}", xlabel="Altura medida + flexión (µm)",
-                ylabel="Fuerza corregida (pN)")
-        eje.legend(fontsize=8, loc="upper left")
-    terminar_figuras((fig,))
+    mostrar_estadisticas(filas)
+    for r in filas:
+        relevantes = [aviso for aviso in r["avisos"].split(" | ")
+                      if aviso and not aviso.startswith("Basal retirada menos aproximación:")]
+        if relevantes:
+            print(f"Aviso {r['fecha']} célula {r['celula']} rep. {r['repeticion']} · {' | '.join(relevantes)}")
+    guardar_tabla(filas)
 
 
 def main():
@@ -648,16 +919,10 @@ def main():
         raise ValueError("Selecciona solo uno de los modos de análisis múltiple.")
     if (not -1 < poisson <= .5
             or not all(np.isfinite(v) and v > 0 for v in
-                       (radio_esfera_um, limite_contacto_nm, limite_offset_pN))):
+                       (radio_esfera_um, limite_contacto_nm))):
         raise ValueError("Revisar parámetros de configuración.")
-    cfg = modelos.Configuracion(radio_esfera_um, poisson, limite_contacto_nm,
-                                limite_offset_pN, diagnosticos and not (modo_lotes or modo_repeticiones))
-    if comparar_contactos:
-        estudiar_contactos(cfg)
-        return
-    validacion = modelos.validar()
-    if cfg.diagnosticos:
-        print("Validación sintética (error relativo, Pa, beta):", validacion)
+    cfg = modelos.Configuracion(radio_esfera_um, poisson, limite_contacto_nm)
+    modelos.validar()
     if modo_repeticiones:
         analizar_repeticiones(cfg)
     elif modo_lotes:

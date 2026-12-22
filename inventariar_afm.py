@@ -38,6 +38,20 @@ excluir_manual motivo_manual estado_revision
 """.split()
 
 
+def filtrar_medidas(filas, fecha, linea_celular, celula, fuerza_nominal_nN, protocolo):
+    """Filtrar por los metadatos verificados, antes de aplicar la calidad visual."""
+    dia = datetime.strptime(fecha, "%d/%m/%Y").date().isoformat() if fecha is not None else None
+    medidas = [f for f in filas if (dia is None or f["fecha_adquisicion"] == dia)
+               and f["linea_celular"] == linea_celular
+               and (celula is None or f["celula"] == str(celula))
+               and f["protocolo"] == protocolo and f["fuerza_metadatos_nN"]
+               and float(f["fuerza_metadatos_nN"]) == fuerza_nominal_nN
+               and (protocolo != "normal" or (f["numero_segmentos"] == "2"
+                    and f["tipos_segmentos"] == "extend | retract"))]
+    return sorted(medidas, key=lambda f: (f["fecha_adquisicion"], int(f["celula"]),
+                                          int(f["repeticion"]), f["ruta_original"]))
+
+
 def interpretar_nombre(fila, avisos):
     m = PATRON.fullmatch(fila["nombre_original"])
     if not m:

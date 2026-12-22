@@ -5,7 +5,7 @@ la primera curva sin revisar o, si ya se revisaron todas, la primera pendiente.
 """
 import csv
 import io
-from datetime import datetime
+from inventariar_afm import clasificar, filtrar_medidas
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -16,9 +16,9 @@ from matplotlib.widgets import Button, TextBox
 
 
 # Configuración de la revisión
-fecha = "02/12/2026"
+fecha = None  # Todas las fechas o "02/12/2026"
 linea_celular = "MCF7"
-celula = 1
+celula = None  # Todas las células o un número
 fuerza_nominal_nN = 3.0
 protocolo = "normal"
 solo_sin_revisar = False
@@ -40,22 +40,19 @@ def leer_inventario(ruta):
 
 def seleccionar(filas):
     # Se incluyen las descartadas para poder consultar y rectificar la decisión.
-    fecha_iso = datetime.strptime(fecha, "%d/%m/%Y").date().isoformat()
-    medidas = [f for f in filas if f["fecha_adquisicion"] == fecha_iso
-               and f["linea_celular"] == linea_celular and f["celula"] == str(celula)
-               and f["protocolo"] == protocolo and f["fuerza_metadatos_nN"]
-               and float(f["fuerza_metadatos_nN"]) == fuerza_nominal_nN
-               and (not solo_sin_revisar or estado(f) == "sin revisar")]
+    medidas = filtrar_medidas(filas, fecha, linea_celular, celula, fuerza_nominal_nN, protocolo)
+    if solo_sin_revisar:
+        medidas = [f for f in medidas if estado(f) == "sin revisar"]
     if not medidas:
         raise ValueError("No hay curvas para los criterios seleccionados.")
-    return sorted(medidas, key=lambda f: int(f["repeticion"]))
+    return medidas
 
 
 def estado(fila):
     if fila["excluir_manual"].lower() in {"sí", "si", "1", "true"}:
         return "descartada"
     actual = fila.get("estado_revision")
-    return actual if actual in ("válida", "pendiente") else "sin revisar"
+    return actual if actual in ("válida", "pendiente", "descartada") else "sin revisar"
 
 
 def guardar(ruta, original, decision, motivo):
@@ -69,7 +66,6 @@ def guardar(ruta, original, decision, motivo):
         campos.append("estado_revision")
     # Solo se revierte la exclusión de calidad. Se respeta el ámbito del análisis.
     if decision == "descartada" or estado(fila) == "descartada":
-        from inventariar_afm import clasificar
         datos = dict(fila)
         datos["numero_segmentos"] = int(fila["numero_segmentos"])
         datos["fuerza_metadatos_nN"] = float(fila["fuerza_metadatos_nN"])
@@ -145,9 +141,12 @@ class Revision:
         return self.medidas[self.indice]
 
     def actualizar(self, mensaje, error=False):
-        self.info.set_text(f"{self.indice+1}/{len(self.medidas)}    ·    Repetición {self.fila['repeticion']}"
-                           f"    ·    {fuerza_nominal_nN:g} nN    ·    Calidad: {estado(self.fila)}"
-                           f"    ·    Protocolo válido: {self.fila['valida_protocolo']}")
+        restantes = sum(estado(f) == "sin revisar" for f in self.medidas)
+        self.info.set_text(
+            f"{self.indice+1}/{len(self.medidas)} · {restantes} sin revisar · "
+            f"{self.fila['fecha_adquisicion']} · {linea_celular} · Célula {self.fila['celula']} · "
+            f"Rep. {self.fila['repeticion']} · {fuerza_nominal_nN:g} nN · "
+            f"Calidad: {estado(self.fila)} · Protocolo válido: {self.fila['valida_protocolo']}")
         self.mensaje.set_text(mensaje)
         self.mensaje.set_color("#ad2820" if error else "#214c52")
         self.fig.canvas.draw_idle()

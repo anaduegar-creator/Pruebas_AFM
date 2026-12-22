@@ -12,9 +12,10 @@ constantes. En el último paso h, el módulo medio es E1 (h/1 s)^(-beta)
 dividido por (1-beta). Esto admite tiempos no uniformes sin remuestreo.
 """
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
-from scipy.optimize import curve_fit, least_squares, minimize_scalar
+from scipy.optimize import least_squares, minimize_scalar
 
 
 # Configuración y datos comunes a los dos modelos
@@ -24,8 +25,6 @@ class Configuracion:
     radio_esfera_um: float
     poisson: float
     limite_contacto_nm: float
-    limite_offset_pN: float
-    diagnosticos: bool
 
 
 @dataclass
@@ -43,7 +42,7 @@ class Ciclo:
     superior_z: float = np.inf  # extremo superior del intervalo basal en µm
 
 
-# Hertz esférico y variantes de diagnóstico
+# Hertz esférico
 
 @dataclass
 class Hertz:
@@ -51,6 +50,7 @@ class Hertz:
     cambio: float  # m
     offset: float  # N
     rmse: float    # pN
+    pendiente: float  # N/m, derivada respecto al avance de la punta
 
 
 def rmse_pN(residuos_N):
@@ -65,28 +65,6 @@ def modelo_hertz(cfg, d, E, cambio=0., offset=0.):
     return offset + factor_hertz(cfg)*E*np.maximum(0., d-cambio)**1.5
 
 
-def ajustar_hertz(cfg, d, f, inicial):
-    """SI. El número de parámetros iniciales selecciona la variante."""
-    lim = cfg.limite_contacto_nm*1e-9
-    off = cfg.limite_offset_pN*1e-12
-    n = len(inicial)
-    if n == 1:
-        x = factor_hertz(cfg)*d**1.5
-        p = [x @ f / (x @ x)]
-    else:
-        def jac(delta, E, cambio, offset=0.):
-            r = np.sqrt(np.maximum(0., delta-cambio))
-            columnas = (factor_hertz(cfg)*r**3, -1.5*factor_hertz(cfg)*E*r, np.ones_like(r))
-            return np.column_stack(columnas[:n])
-
-        p, _ = curve_fit(
-            lambda delta, *p: modelo_hertz(cfg, delta, *p), d, f, p0=inicial, jac=jac,
-            bounds=([np.finfo(float).tiny, -lim, -off][:n], [np.inf, lim, off][:n]),
-            x_scale=[inicial[0], lim, off][:n],
-            sigma=np.full(f.shape, np.max(abs(f))), ftol=1e-12, xtol=1e-14)
-    return Hertz(*np.pad(p, (0, 3-n)), rmse_pN(f-modelo_hertz(cfg, d, *p)))
-
-
 def datos_aproximacion(c: Ciclo):
     """Indentación respecto al cruce inicial (m) y fuerza corregida (N), sin recorte."""
     d = (c.contacto-c.z[c.aprox]-c.flexion[c.aprox])*1e-6
@@ -94,110 +72,126 @@ def datos_aproximacion(c: Ciclo):
     return d, f
 
 
-def limites_hertz(h, cfg):
-    limites = []
-    if np.isclose(abs(h.cambio)*1e9, cfg.limite_contacto_nm):
-        limites.append("contacto")
-    if np.isclose(abs(h.offset)*1e12, cfg.limite_offset_pN):
-        limites.append("offset")
-    if h.E <= 1e-8:
-        limites.append("E inferior")
-    return limites
+def modelo_conjunto(cfg, d, E, cambio, offset, pendiente):
+    """Fuerza en N. d es el avance en m tras descontar F/k, positivo hacia la muestra.
 
-
-def ajustar_aproximacion(c: Ciclo, inicio, cfg: Configuracion, avisos, informes):
-    """Hertz sobre toda la aproximación, con contacto y offset libres."""
-    d, f = datos_aproximacion(c)
-    if cfg.diagnosticos:
-        region = (np.arange(d.size) >= inicio) & (d > 0)
-        x, y = d[region], f[region]
-        fijo = ajustar_hertz(cfg, x, y, (1.,))
-        libre = ajustar_hertz(cfg, x, y, (fijo.E, 0.))
-        offset = ajustar_hertz(cfg, x, y, (libre.E, libre.cambio, 0.))
-        for nombre, ajuste in zip(("Fijo", "Libre", "Libre + offset"), (fijo, libre, offset)):
-            informes.append((nombre, ajuste))
-    inicial = max(1., f.max()/modelo_hertz(cfg, d.max(), 1.))
-    h = ajustar_hertz(cfg, d, f, (inicial, 0., 0.))
-    for limite in limites_hertz(h, cfg):
-        if limite == "E inferior":
-            raise RuntimeError("Hertz alcanzó el límite inferior del módulo.")
-        avisos.append(f"{limite.capitalize()} de Hertz en el límite.")
-    return h
-
-
-def ajustar_dos_dominios(cfg, d, f):
-    """Aproximación completa en SI. Para cada contacto candidato, modelo_hertz
-    predice cero si d <= cambio y Hertz sobre d-cambio en el resto. Al pasar
-    solo dos parámetros, el offset permanece en cero. No se reajusta la basal.
+    La recta termina en (cambio, offset). A partir de ahí solo se añade
+    la respuesta de Hertz a la fuerza en el contacto, sin prolongar la pendiente.
     """
-    if not d.min() < 0 < d.max() or f.max() <= 0:
-        raise ValueError("No hay datos suficientes a ambos lados del cruce.")
-    inicial = max(1., f.max()/modelo_hertz(cfg, d.max(), 1.))
-    ajuste = ajustar_hertz(cfg, d, f, (inicial, 0.))
-    if not d.min() < ajuste.cambio < d.max():
-        raise RuntimeError("El contacto ajustado deja un dominio sin muestras.")
-    return ajuste
+    return modelo_hertz(cfg, d, E, cambio, offset) + pendiente*np.minimum(d-cambio, 0.)
 
 
-def comparar_contactos(c, inicio, cfg):
-    """Ambos RMSE en pN sobre todas las muestras de la misma aproximación."""
-    d, f = datos_aproximacion(c)
-    resultados = []
-    for nombre in ("Hertz actual", "Dos dominios"):
-        try:
-            if nombre == "Hertz actual":
-                h = ajustar_aproximacion(c, inicio, cfg, [], [])
-            else:
-                h = ajustar_dos_dominios(cfg, d, f)
-            pred = modelo_hertz(cfg, d, h.E, h.cambio, h.offset)
-            limites = limites_hertz(h, cfg)
-            estado = "sí / " + (", ".join(limites) or "ninguno")
-            resultados.append((nombre, h, pred*1e9, estado))
-        except (ValueError, RuntimeError, FloatingPointError) as error:
-            resultados.append((nombre, None, None, f"no / {error}"))
-    return resultados
+def ajustar_conjunto(cfg, d, f, zona, min_puntos, margen_nm, ruido_pN):
+    """Un único modelo continuo en la selección de aproximación (m, N)."""
+    if zona.sum() < 2*min_puntos or min_puntos < 4 or margen_nm <= 0:
+        raise ValueError("Intervalo insuficiente para ajustar ambos dominios.")
+    x, y = d[zona], f[zona]
+    lim = cfg.limite_contacto_nm*1e-9
+    orden = np.sort(x)
+    bajo, alto = max(-lim, orden[2]), min(lim, orden[-3])
+    if bajo >= alto:
+        raise ValueError("Ventana fuera del límite de búsqueda del contacto.")
+    escala = max(np.ptp(y), 1e-15)
+    factor = factor_hertz(cfg)
+
+    def residuos(p):
+        return (modelo_conjunto(cfg, x, *p)-y)/escala
+
+    def jac(p):
+        E, cambio, _, pendiente = p
+        u = x-cambio
+        raiz = np.sqrt(np.maximum(u, 0.))
+        return np.column_stack((factor*raiz**3,
+                                np.where(u < 0, -pendiente, -1.5*factor*E*raiz),
+                                np.ones_like(x), np.minimum(u, 0.)))/escala
+
+    # Mismos arranques para todas las curvas. El quiebro de la recta puede
+    # producir mínimos locales. Ni la pendiente ni la ordenada están acotadas.
+    intentos = []
+    centro = 0. if bajo < 0 < alto else (bajo+alto)/2
+    inicios = (centro, (bajo+centro)/2, (alto+centro)/2)
+    for inicio in inicios:
+        u = x-inicio
+        m, b = np.polyfit(u[u < 0], y[u < 0], 1)
+        E = max(1., (y.max()-b)/(factor*u.max()**1.5))
+        ajuste = least_squares(residuos, [E, inicio, b, m], jac=jac,
+                               bounds=([1e-9, bajo, -np.inf, -np.inf],
+                                       [np.inf, alto, np.inf, np.inf]),
+                               x_scale=[E, lim, escala, escala/np.ptp(x)],
+                               ftol=1e-12, xtol=1e-14, gtol=1e-12)
+        if ajuste.success:
+            intentos.append(ajuste)
+    if not intentos:
+        raise RuntimeError("Sin convergencia del ajuste conjunto.")
+    mejor = min(intentos, key=lambda a: a.cost)
+    E, cambio, b, m = mejor.x
+    h = Hertz(E, cambio, b, rmse_pN(mejor.fun*escala), m)
+    limites = []
+    if mejor.active_mask[0]:
+        limites.append("E inferior")
+    if mejor.active_mask[1] or np.isclose(cambio, [bajo, alto], atol=1e-13, rtol=0).any():
+        limites.append("contacto")
+    u = x-cambio
+    soporte = min(np.sum(u < 0), np.sum(u > 0))
+    if soporte < min_puntos or min(-u.min(), u.max()) < margen_nm*1e-9:
+        raise ValueError("Falta recorrido o muestras a ambos lados del contacto.")
+    if not np.isfinite(mejor.x).all() or not np.isfinite(h.rmse):
+        raise ValueError("Parámetros o error no finitos.")
+
+    # Indicadores de revisión. No alteran la selección ni el peso de las muestras.
+    avisos = []
+    if limites:
+        avisos.append("Límite alcanzado en " + ", ".join(limites))
+    if abs(cambio)*1e9 > margen_nm:
+        avisos.append(f"Contacto a {abs(cambio)*1e9:.0f} nm del cruce inicial.")
+    cerca = np.abs(u) <= margen_nm*1e-9
+    if cerca.sum() < 4:
+        avisos.append("Escasas muestras próximas al contacto.")
+    else:
+        error = rmse_pN(mejor.fun[cerca]*escala)
+        if error > 2*ruido_pN:
+            avisos.append(f"RMSE a ±{margen_nm:g} nm de {error:.1f} pN superior al doble del ruido basal.")
+    # Normalizar las columnas evita que las unidades SI dominen el condicionamiento.
+    normas = np.linalg.norm(mejor.jac, axis=0)
+    if np.any(normas == 0) or np.linalg.cond(mejor.jac/normas) > 1e4:
+        avisos.append("Parámetros mal determinados por el ajuste.")
+    return h, limites, avisos
 
 
-def validar_dos_dominios(cfg):
-    """Generar alturas por el problema directo, sin reutilizar el ajuste inverso."""
-    rng = np.random.default_rng(42)
-    errores = []
-    for E, k, sesgo in ((450., .05, -.4), (800., .16, 0.), (1500., .3, .5)):
-        real = 4e-6
-        inicial = real + sesgo*cfg.limite_contacto_nm*1e-9
-        delta = np.linspace(-1.5e-6, 1e-6, 2501)
-        fuerza = (4/3)*E/(1-cfg.poisson**2)*np.sqrt(cfg.radio_esfera_um*1e-6)*np.maximum(delta, 0)**1.5
-        altura = real - delta - fuerza/k
-        for ruido in (0., 0.002):
-            medida = fuerza + rng.normal(0., ruido*fuerza.max(), delta.size)
-            d = inicial - altura - medida/k
-            h = ajustar_dos_dominios(cfg, d, medida)
-            dz = abs(inicial-h.cambio-real)*1e9
-            de = abs(h.E/E-1)*100
-            if not (dz < (2. if ruido else .001) and de < (.5 if ruido else .001)):
-                raise RuntimeError(f"Validación de contacto fallida: {dz:g} nm, {de:g} %.")
-            errores.append((dz, de))
-    return np.max(errores, axis=0)
+def geometria_contacto(c, local):
+    """Alturas de punta y sensor en µm, indentación de todo el ciclo en m.
+
+    La coordenada de punta ya incluye Fc/k. En la formulación con altura
+    medida se usa la flexión relativa; ambas expresiones deben coincidir.
+    """
+    punta = c.contacto - local.cambio*1e6
+    medida = punta - local.offset/c.k*1e6
+    delta = (punta - c.z - c.flexion)*1e-6
+    relativa = (medida-c.z)*1e-6 - (c.fuerza*1e-9-local.offset)/c.k
+    if not np.allclose(delta, relativa, rtol=1e-12, atol=1e-18):
+        raise ValueError("La altura medida y la coordenada de punta no son coherentes.")
+    return punta, medida, delta
 
 
 # Relajación PLR y solución numérica de Ting
 
 def pesos_plr(retardos_s, q):
     """Integral por intervalo de E(u)/E(1 s) con q = 1-beta, incluido u=0."""
-    return -np.diff(retardos_s ** q) / q
+    potencias = retardos_s ** q
+    return (potencias[:-1] - potencias[1:]) / q
 
 
 def calcular_t1(t, i, pico, pesos, velocidad, q):
     """Devuelve índice, peso parcial y t1 en s, o None tras la separación."""
     # Resolver integral(t1,t_i) de E(t_i-s) d'(s) ds = 0.
     # La carga acumulada hasta t1 compensa la historia neta hasta t_i.
-    carga = np.cumsum(pesos[:pico] * velocidad[:pico])
+    carga = (pesos[:pico] * velocidad[:pico]).cumsum()
     objetivo = carga[-1] + pesos[pico:] @ velocidad[pico:i]
     if objetivo <= 0:
         return None
     if objetivo > carga[-1]:
         raise ValueError("La retirada incluye una recarga incompatible con Ting.")
-    j = np.searchsorted(carga, objetivo)
+    j = carga.searchsorted(objetivo)
     parcial = (objetivo - (carga[j-1] if j else 0.0)) / velocidad[j]
     retardo = max(0., (t[i]-t[j])**q - q*parcial) ** (1/q)
     return j, parcial, np.clip(t[i]-retardo, t[j], t[j+1])
@@ -216,6 +210,16 @@ def ting(t, d, modulo, beta, radio, nu):
     """Historia desde d[0]=0. Tras la separación t1 y la fuerza quedan a cero."""
     if not (0 <= beta < 1 and modulo > 0 and radio > 0 and -1 < nu <= 0.5):
         raise ValueError("Parámetros de Ting no válidos.")
+    integral, t1 = integral_ting(t, d, beta)
+    return escalar_ting(integral, modulo, radio, nu), t1
+
+
+def escalar_ting(integral, modulo, radio, nu):
+    return integral * (4 * modulo * np.sqrt(radio) / (3 * (1-nu**2)))
+
+
+def integral_ting(t, d, beta):
+    """Parte de la solución independiente del módulo, sin remuestrear la historia."""
     dt = np.diff(t)
     pico = np.argmax(d)
     if (t.shape != d.shape or d[0] != 0 or not 0 < pico < len(d)-1
@@ -247,7 +251,7 @@ def ting(t, d, modulo, beta, radio, nu):
             fin = d[j] + velocidad[j]*h
             fuerza[i] += parcial * (fin**1.5 - potencia[j]) / h
 
-    return fuerza * (4 * modulo * np.sqrt(radio) / (3 * (1-nu**2))), t1
+    return fuerza, t1
 
 
 def ajustar_ting_fijo(t, d, f, mascara, radio, nu):
@@ -257,6 +261,7 @@ def ajustar_ting_fijo(t, d, f, mascara, radio, nu):
     if not escala > 0:
         raise ValueError("No hay señal de fuerza para Ting.")
 
+    @lru_cache(maxsize=16)
     def evaluar(beta):
         base, t1 = ting(t, d, 1., beta, radio, nu)
         x = base[mascara]
@@ -300,14 +305,14 @@ def historia_indentacion(c, d):
 
 
 @dataclass
-class Variante:
+class ResultadoTing:
     """E(1 s) en Pa, beta adimensional y predicción en N para el ciclo completo."""
     modulo: float
     beta: float
     cambio_nm: float
-    offset_pN: float
     pred: np.ndarray
     convergencia: bool
+    contacto_fijo: bool
 
     def limites(self, cfg):
         activos = []
@@ -315,7 +320,6 @@ class Variante:
             ("E", self.modulo, 0., np.inf),
             ("beta", self.beta, 0., 1-1e-6),
             ("dc", self.cambio_nm, -cfg.limite_contacto_nm, cfg.limite_contacto_nm),
-            ("F0", self.offset_pN, -cfg.limite_offset_pN, cfg.limite_offset_pN),
         ):
             if np.isclose(valor, bajo, atol=1e-6):
                 activos.append(nombre+" inf.")
@@ -324,26 +328,35 @@ class Variante:
         return ", ".join(activos) or "ninguno"
 
 
-def inicializar_ting(c, d, cfg, informes):
-    """Conserva la estimación inicial a contacto fijo y la validación temporal."""
+def muestras_ting(c, d, intervalo_um):
+    """Separar la historia completa de la máscara experimental de ajuste."""
     tramo, t, delta = historia_indentacion(c, d)
     f = np.r_[0., c.fuerza[tramo]*1e-9]
     a = np.r_[False, c.aprox[tramo]]
     # La adhesión se excluye del coste, nunca de la historia de indentación.
     usar = (delta > 0) & (a | (f >= 0))
+    if intervalo_um is not None:
+        # Ventana fija en indentación Hertz para ambas ramas. La historia sigue completa.
+        bajo, alto = intervalo_um
+        usar &= (delta*1e6 >= bajo) & (delta*1e6 <= alto)
     if min(usar[a].sum(), usar[~a].sum()) < 3:
         raise ValueError("Puntos insuficientes para ajustar las dos ramas.")
-    args = (cfg.radio_esfera_um*1e-6, cfg.poisson)
-    sol = ajustar_ting_fijo(t, delta, f, usar, *args)
-    # Repetir con paso doble conservando el máximo y los extremos.
-    ids = np.unique(np.r_[0:len(t):2, delta.argmax(), len(t)-1])
-    gruesa = ajustar_ting_fijo(t[ids], delta[ids], f[ids], usar[ids], *args)
-    if abs(gruesa.modulo/sol.modulo-1) > 0.02 or abs(gruesa.beta-sol.beta) > 0.01:
-        raise RuntimeError("Ajuste inestable al duplicar el paso temporal.")
-    if cfg.diagnosticos:
-        informes.append(("Paso doble (Pa, beta):", gruesa.modulo, gruesa.beta))
     mascara = np.zeros_like(c.aprox)
     mascara[tramo] = usar[1:]
+    return tramo, t, delta, f, usar, mascara
+
+
+def inicializar_ting(c, d, cfg, fc_N, intervalo_um):
+    tramo, t, delta, f, usar, mascara = muestras_ting(c, d, intervalo_um)
+    args = (cfg.radio_esfera_um*1e-6, cfg.poisson)
+    # Objetivo equivalente a observar Fc + F_PLR. La máscara usa la señal original.
+    objetivo = f - fc_N
+    sol = ajustar_ting_fijo(t, delta, objetivo, usar, *args)
+    # Repetir con paso doble conservando el máximo y los extremos.
+    ids = np.unique(np.r_[0:len(t):2, delta.argmax(), len(t)-1])
+    gruesa = ajustar_ting_fijo(t[ids], delta[ids], objetivo[ids], usar[ids], *args)
+    if abs(gruesa.modulo/sol.modulo-1) > 0.02 or abs(gruesa.beta-sol.beta) > 0.01:
+        raise RuntimeError("Ajuste inestable al duplicar el paso temporal.")
     return sol, tramo, mascara
 
 
@@ -353,52 +366,58 @@ def fuerza_ciclo(d, tramo, fuerza, offset=0.):
     return pred
 
 
-def predecir_ting(c, contacto, cfg, modulo, beta, cambio_nm, offset_pN=0.):
-    # Desplazamiento positivo hacia mayor indentación. Un único F0 para todo el ciclo.
-    offset = offset_pN*1e-12
-    flexion = (c.fuerza*1e-9 - offset)/c.k
-    d = (contacto - c.z)*1e-6 - cambio_nm*1e-9 - flexion
-    tramo, t, delta = historia_indentacion(c, d)
-    fuerza, _ = ting(t, delta, modulo, beta, cfg.radio_esfera_um*1e-6, cfg.poisson)
-    return fuerza_ciclo(d, tramo, fuerza, offset)
+def reproducir_ting(c, punta, delta, cfg, fc_N, intervalo, modulo, beta, cambio_nm, fijo):
+    """Reconstruir la predicción guardada sin volver a optimizar los parámetros."""
+    tramo, t, d, _, _, mascara = muestras_ting(c, delta, intervalo)
+    if not fijo:
+        avance = (punta-c.z)*1e-6 - cambio_nm*1e-9 - c.fuerza*1e-9/c.k
+        tramo, t, d = historia_indentacion(c, avance)
+    fuerza, _ = ting(t, d, modulo, beta, cfg.radio_esfera_um*1e-6, cfg.poisson)
+    pred = fuerza_ciclo(delta, tramo, fuerza, fc_N)
+    resultado = ResultadoTing(modulo, beta, cambio_nm, pred, True, fijo)
+    return resultado, mascara
 
 
-def ajustar_ting_libre(c, contacto, inicial, usar, cfg, informes, con_offset=False):
-    # Las muestras basales restringen F0 con el mismo peso que cada dato de contacto.
-    # Se mantienen fuera del RMSE para conservar la comparación con Ting 1.
-    n = 4 if con_offset else 3
-    x0 = [*inicial, 0.][:n]
-    escala = [inicial[0], 0.2, cfg.limite_contacto_nm, cfg.limite_offset_pN][:n]
-    inferior = [1e-9, 0., -cfg.limite_contacto_nm, -cfg.limite_offset_pN][:n]
-    superior = [np.inf, 1-1e-6, cfg.limite_contacto_nm, cfg.limite_offset_pN][:n]
+def ajustar_ting(c, contacto_um, delta_m, cfg, fc_N, intervalo_um=None, contacto_fijo=False,
+                 previos=None):
+    """Reutilizar A y B únicamente si no cambian la geometría, Fc ni la máscara."""
+    fijo, libre, usar = previos or (None, None, None)
+    if fijo is None and (contacto_fijo or libre is None):
+        sol, tramo, usar = inicializar_ting(c, delta_m, cfg, fc_N, intervalo_um)
+        pred = fuerza_ciclo(delta_m, tramo, sol.fuerza, fc_N)
+        fijo = ResultadoTing(sol.modulo, sol.beta, 0., pred, True, True)
+    if not contacto_fijo and libre is None:
+        libre = ajustar_contacto_libre(c, contacto_um, cfg, fc_N, fijo, usar)
+    return fijo, libre, usar
+
+
+def ajustar_contacto_libre(c, contacto_um, cfg, fc_N, sol, usar):
+    # B parte del contacto de Hertz y de la solución de A en la misma región.
+    # La flexión ya está incluida en la coordenada de punta. Fc solo se suma a la fuerza.
+    avance = (contacto_um - c.z)*1e-6
+    flexion = c.fuerza*1e-9/c.k
+
+    # Las diferencias finitas de E1 reutilizan exactamente la misma integral.
+    @lru_cache(maxsize=8)
+    def integral(beta, cambio_nm):
+        d = avance - cambio_nm*1e-9 - flexion
+        historia, t, delta = historia_indentacion(c, d)
+        return historia, integral_ting(t, delta, beta)[0]
+
+    def predecir(x):
+        modulo, beta, cambio_nm = x
+        historia, base = integral(beta, cambio_nm)
+        fuerza = escalar_ting(base, modulo, cfg.radio_esfera_um*1e-6, cfg.poisson)
+        return fuerza_ciclo(avance, historia, fuerza, fc_N)
 
     def residuos(x):
-        pred = predecir_ting(c, contacto, cfg, *x)
-        return (pred[usar] - c.fuerza[usar]*1e-9)*1e12
+        return (predecir(x)[usar] - c.fuerza[usar]*1e-9)*1e12
 
-    ajuste = least_squares(residuos, x0, bounds=(inferior, superior),
-                           x_scale=escala, jac="3-point", max_nfev=100)
-    if cfg.diagnosticos or not ajuste.success:
-        informes.append((f"Ting {n-1}: {ajuste.message}",))
-    parametros = np.pad(ajuste.x, (0, 4-n))
-    return Variante(*parametros, predecir_ting(c, contacto, cfg, *parametros), ajuste.success)
-
-
-def ajustar_ting(c: Ciclo, contacto, delta, cfg: Configuracion, informes):
-    """Contacto Hertz en µm, indentación de referencia en m. Devuelve modelos y máscara."""
-    sol, tramo, mascara = inicializar_ting(c, delta, cfg, informes)
-    usar = mascara | (c.aprox & (c.z >= c.limite_z) & (c.z <= c.superior_z))
-    inicial = (sol.modulo, sol.beta, 0.)
-    principal = ajustar_ting_libre(c, contacto, inicial, usar, cfg, informes)
-    if not cfg.diagnosticos:
-        return {2: principal}, mascara
-
-    pred = fuerza_ciclo(delta, tramo, sol.fuerza)
-    fijo = Variante(sol.modulo, sol.beta, 0., 0., pred, True)
-    if principal.convergencia:
-        inicial = (principal.modulo, principal.beta, principal.cambio_nm)
-    completo = ajustar_ting_libre(c, contacto, inicial, usar, cfg, informes, con_offset=True)
-    return {1: fijo, 2: principal, 3: completo}, mascara
+    limite = cfg.limite_contacto_nm
+    ajuste = least_squares(residuos, [sol.modulo, sol.beta, 0.],
+                           bounds=([1e-9, 0., -limite], [np.inf, 1-1e-6, limite]),
+                           x_scale=[sol.modulo, 0.2, limite], jac="3-point", max_nfev=100)
+    return ResultadoTing(*ajuste.x, predecir(ajuste.x), ajuste.success, False)
 
 
 def residuos_pN(c, modelo, sel):
